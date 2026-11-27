@@ -5,7 +5,7 @@ import type { ControlApiCancelResult, ControlApiDeleteResult, ControlApiSendResu
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
-import { deleteConversationInBrowser, sessionControlsFor, stopSessionTurn } from './bridge.js';
+import { deleteConversationInBrowser, noteDeletedConversation, sessionControlsFor, stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
@@ -302,6 +302,7 @@ async function removeChat(sessionId: string, rawBody: unknown): Promise<ActionRe
     if (remote.error === 'delete_timeout') throw new RequestError(504, 'delete_timeout', 'browser did not confirm deletion in time');
     throw new RequestError(502, 'remote_delete_failed', remote.status ? `ChatGPT returned HTTP ${remote.status}` : (remote.error ?? 'remote delete failed'));
   }
+  noteDeletedConversation(session.conversationId);
   const localRemoved = body.removeLocal === false ? false : await removeLocalSession(sessionId, { notify: true });
   logInfo(`control API: deleted ChatGPT chat ${session.conversationId} for session ${sessionId} (localRemoved=${localRemoved})`);
   const reply: ControlApiDeleteResult = {

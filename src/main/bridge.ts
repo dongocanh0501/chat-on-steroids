@@ -924,6 +924,23 @@ export interface BrowserDeleteResult {
 }
 
 const pendingDeletes = new Map<string, { conversationId: string; taken: boolean; settle: (result: BrowserDeleteResult) => void }>();
+const DELETED_CONVERSATION_SUPPRESS_MS = 60_000;
+const recentlyDeletedConversations = new Map<string, number>();
+
+/** Suppresses late extension observations for a conversation deleted via the Control API. */
+export function noteDeletedConversation(id: string, ttlMs = DELETED_CONVERSATION_SUPPRESS_MS): void {
+  const clean = id.trim().toLowerCase();
+  if (!clean) return;
+  recentlyDeletedConversations.set(clean, Date.now() + ttlMs);
+}
+
+function isRecentlyDeletedConversation(id: string, now = Date.now()): boolean {
+  for (const [key, expiresAt] of recentlyDeletedConversations) {
+    if (expiresAt <= now) recentlyDeletedConversations.delete(key);
+  }
+  const expiresAt = recentlyDeletedConversations.get(id.trim().toLowerCase());
+  return expiresAt !== undefined && expiresAt > now;
+}
 
 /** Asks a connected companion extension to hide/delete a ChatGPT conversation via Web API (`is_visible: false`). */
 export function deleteConversationInBrowser(conversationId: string, timeoutMs = 15_000): Promise<BrowserDeleteResult> {
@@ -962,6 +979,7 @@ function completePendingDelete(raw: unknown): boolean {
   const ok = body['ok'] === true;
   const status = typeof body['status'] === 'number' && Number.isFinite(body['status']) ? body['status'] : undefined;
   const error = typeof body['error'] === 'string' ? body['error'].slice(0, 80) : undefined;
+  if (ok) noteDeletedConversation(entry.conversationId);
   entry.settle({ ok, ...(status !== undefined ? { status } : {}), ...(error ? { error } : {}) });
   return true;
 }
@@ -4117,6 +4135,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    if (isRecentlyDeletedConversation(id)) {
+      return json(res, 200, { sessionId: null, stored: 0, ignored: 'deleted' }, origin);
+    }
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
     // therefore not enough authority on its own. A command-opened document also carries the
@@ -7223,6 +7244,7 @@ export async function stopBridge(): Promise<void> {
     browserWake?.dispose();
     browserWake = null;
     browserControl.reset();
+    recentlyDeletedConversations.clear();
     if (browserPresenceTimer) clearTimeout(browserPresenceTimer);
     browserPresenceTimer = null;
     server = null;

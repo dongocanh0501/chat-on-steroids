@@ -109,6 +109,7 @@ const {
   NAVIGATION_RECOVERY_COOLDOWN_MS,
   DEFAULT_PORTS,
   revealChatInBrowser,
+  noteDeletedConversation,
   followChatInBackground,
   notifyBrowserActivity,
   startBridge,
@@ -20524,5 +20525,22 @@ describe('turn_messages retraction over bridge', () => {
     expect(delta.body.stream).toEqual([
       expect.objectContaining({ kind: 'assistant_message', messageId: 'msg-dropped', retracted: true })
     ]);
+  });
+
+  it('ignores late /events for a conversation deleted via Control API so no ghost session is recreated', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000de1e';
+    noteDeletedConversation(conversationId);
+    const reply = await request('POST', '/events', {
+      body: {
+        conversationId,
+        events: [
+          { kind: 'user_message', time: 100, messageId: 'msg-ghost', text: 'Ghost echo' }
+        ]
+      }
+    });
+    expect(reply.status).toBe(200);
+    expect(reply.body).toEqual({ sessionId: null, stored: 0, ignored: 'deleted' });
+    expect(await findSessionByConversation(conversationId)).toBeNull();
   });
 });
