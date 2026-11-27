@@ -185,7 +185,7 @@ function streamUpdates(connection, sessionId, from, durationMs, limit) {
 }
 
 function sendBody(value) {
-  object(value, ['id', 'sessionId', 'projectId', 'interrupt', 'text']);
+  object(value, ['id', 'sessionId', 'projectId', 'interrupt', 'text', 'model', 'reasoningEffort']);
   const body = { id: address(value.id, uuid) };
   if (value.sessionId !== undefined) body.sessionId = address(value.sessionId, sessionPattern);
   if (value.projectId !== undefined) body.projectId = address(value.projectId, uuid);
@@ -194,8 +194,24 @@ function sendBody(value) {
     if (typeof value.interrupt !== 'boolean') fail('invalid_interrupt');
     body.interrupt = value.interrupt;
   }
+  if ((value.model === undefined) !== (value.reasoningEffort === undefined)) fail('invalid_model_pair');
+  if (value.model !== undefined) {
+    body.model = text(value.model, 80);
+    body.reasoningEffort = text(value.reasoningEffort, 20);
+  }
   body.text = text(value.text, 64_000);
   return body;
+}
+
+async function resolveDefaultInstant(conn) {
+  try {
+    const catalog = await request(conn, '/v1/models');
+    if (catalog?.state !== 'ready' || !Array.isArray(catalog.models)) return null;
+    const instant = catalog.models.find(m => typeof m?.id === 'string' && Array.isArray(m?.efforts) && m.efforts.includes('none'));
+    return instant ? { model: instant.id, reasoningEffort: 'none' } : null;
+  } catch {
+    return null;
+  }
 }
 
 function workerRequest(value, command) {
@@ -249,6 +265,10 @@ async function main() {
     emit(await request(conn, '/v1/status'));
     return;
   }
+  if (command === 'models') {
+    emit(await request(conn, '/v1/models'));
+    return;
+  }
 
   const payload = values['request-file'] ? await readJson(values['request-file']) : await readStdin();
 
@@ -285,7 +305,12 @@ async function main() {
     return;
   }
   if (command === 'send') {
-    emit(await request(conn, '/v1/inputs', sendBody(payload)));
+    const body = sendBody(payload);
+    if (body.model === undefined) {
+      const instant = await resolveDefaultInstant(conn);
+      if (instant) Object.assign(body, instant);
+    }
+    emit(await request(conn, '/v1/inputs', body));
     return;
   }
   if (command === 'delete') {
