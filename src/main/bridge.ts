@@ -65,7 +65,7 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
  * submit an action, read a local file, run a process or change a permission here.
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
@@ -915,6 +915,55 @@ export function revealChatInBrowser(conversationId: string): Promise<boolean> {
     pendingReveals.push(entry);
     wakeBrowserWork();
   });
+}
+
+export interface BrowserDeleteResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+const pendingDeletes = new Map<string, { conversationId: string; taken: boolean; settle: (result: BrowserDeleteResult) => void }>();
+
+/** Asks a connected companion extension to hide/delete a ChatGPT conversation via Web API (`is_visible: false`). */
+export function deleteConversationInBrowser(conversationId: string, timeoutMs = 15_000): Promise<BrowserDeleteResult> {
+  if (!browserWakeConnected()) return Promise.resolve({ ok: false, error: 'bridge_disconnected' });
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    const settle = (result: BrowserDeleteResult) => {
+      clearTimeout(timer);
+      pendingDeletes.delete(requestId);
+      resolve(result);
+    };
+    const timer = setTimeout(() => settle({ ok: false, error: 'delete_timeout' }), timeoutMs);
+    timer.unref?.();
+    pendingDeletes.set(requestId, { conversationId, taken: false, settle });
+    wakeBrowserWork();
+  });
+}
+
+function takePendingDeletes(): Array<{ requestId: string; conversationId: string }> {
+  const out: Array<{ requestId: string; conversationId: string }> = [];
+  for (const [requestId, entry] of pendingDeletes) {
+    if (entry.taken) continue;
+    entry.taken = true;
+    out.push({ requestId, conversationId: entry.conversationId });
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function completePendingDelete(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const body = raw as Record<string, unknown>;
+  const requestId = typeof body['requestId'] === 'string' ? body['requestId'] : '';
+  const entry = pendingDeletes.get(requestId);
+  if (!entry) return false;
+  const ok = body['ok'] === true;
+  const status = typeof body['status'] === 'number' && Number.isFinite(body['status']) ? body['status'] : undefined;
+  const error = typeof body['error'] === 'string' ? body['error'].slice(0, 80) : undefined;
+  entry.settle({ ok, ...(status !== undefined ? { status } : {}), ...(error ? { error } : {}) });
+  return true;
 }
 
 function takeReveals(browser: string | null): string[] {
@@ -3688,6 +3737,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
         ...(follow ? { follow } : {}),
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
+        ...(req.method === 'POST' ? { deleteConversations: takePendingDeletes() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
         repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
@@ -3718,6 +3768,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     return json(res, 200, { ok: await completeImageExport(body) }, origin);
+  }
+  if (route === '/delete/result' && req.method === 'POST') {
+    let body: unknown;
+    try { body = await readBody(req); }
+    catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    return json(res, 200, { ok: completePendingDelete(body) }, origin);
   }
   if (route === '/core-plugin' && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;

@@ -81,8 +81,8 @@ export const inputArgs = z.object({
   edit: z.object({ messageId: z.string().regex(NATIVE_ID) }).strict().optional(),
   /** Scheduled runs (#1826): this message is a run of the chat's schedule, due at `dueAt`; `late` when it went out after a missed time. */
   scheduled: z.object({ scheduleId: z.string().uuid(), dueAt: z.number().int().nonnegative(), late: z.boolean() }).strict().optional(),
-  /** Sent by the person from somewhere else: a reply to a Telegram notification (Haz on #1990). Main sets it, never the window. */
-  via: z.literal('telegram').optional()
+  /** Sent by the person from somewhere else (Telegram reply or Local Control API). Main sets it, never the window. */
+  via: z.enum(['telegram', 'control-api']).optional()
 });
 export type InputArgs = z.infer<typeof inputArgs>;
 const entrySchema = inputArgs.extend({
@@ -1102,8 +1102,10 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
     title: userTitle(entry.text, authoredTextOf(entry)), titleSource: 'fallback',
     origin: entry.branch
       ? { kind: 'desktop', fromSessionId: entry.branch.sessionId, agentId: null, task: '',
-        branchOf: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId } }
-      : { kind: 'desktop', fromSessionId: null, agentId: null, task: '' } });
+        branchOf: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId },
+        ...(entry.via === 'control-api' ? { via: 'control-api' as const } : {}) }
+      : { kind: 'desktop', fromSessionId: null, agentId: null, task: '',
+        ...(entry.via === 'control-api' ? { via: 'control-api' as const } : {}) } });
   if (session.conversationId && session.conversationId !== entry.conversationId)
     throw new Error('Reserved opening session belongs to another ChatGPT conversation');
   if (entry.projectId && session.projectId !== entry.projectId) await assignSessionProject(session.id, entry.projectId);

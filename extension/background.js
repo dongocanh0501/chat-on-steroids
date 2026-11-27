@@ -3528,6 +3528,67 @@ async function runImageExports(jobs) {
   }
 }
 
+const deleteConversationsInFlight = new Set();
+
+/**
+ * Hides/deletes ChatGPT conversations requested by the local control API (`PATCH is_visible: false`)
+ * using the browser's signed-in ChatGPT session and closes any matching open tabs.
+ */
+async function runDeleteConversations(jobs) {
+  if (!Array.isArray(jobs)) return;
+  for (const job of jobs.slice(0, 5)) {
+    const requestId = typeof job?.requestId === 'string' && /^[0-9a-f-]{36}$/i.test(job.requestId) ? job.requestId : null;
+    const conversationId = cleanConversationId(job?.conversationId);
+    if (!requestId || !conversationId || deleteConversationsInFlight.has(requestId)) continue;
+    deleteConversationsInFlight.add(requestId);
+    void (async () => {
+      let ok = false;
+      let status;
+      let error;
+      try {
+        const signedIn = await fetch('https://chatgpt.com/api/auth/session', { credentials: 'include' });
+        if (!signedIn.ok) {
+          status = signedIn.status;
+          error = 'auth_unavailable';
+        } else {
+          const session = await signedIn.json().catch(() => null);
+          const accessToken = typeof session?.accessToken === 'string' ? session.accessToken : '';
+          if (!accessToken) {
+            error = 'auth_unavailable';
+          } else {
+            const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + accessToken };
+            if (typeof session?.account?.id === 'string' && session.account.id) headers['ChatGPT-Account-Id'] = session.account.id;
+            const resp = await fetch('https://chatgpt.com/backend-api/conversation/' + encodeURIComponent(conversationId), {
+              method: 'PATCH',
+              credentials: 'include',
+              headers,
+              body: JSON.stringify({ is_visible: false })
+            });
+            status = resp.status;
+            if (resp.ok || resp.status === 404) {
+              ok = true;
+              const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS }).catch(() => []);
+              for (const tab of tabs) {
+                if (tab?.id !== undefined && conversationForTab(tab) === conversationId) {
+                  await chrome.tabs.remove(tab.id).catch(() => undefined);
+                }
+              }
+            } else {
+              error = 'remote_delete_failed';
+            }
+          }
+        }
+      } catch {
+        error = 'remote_delete_failed';
+      }
+      await call('/delete/result', {
+        method: 'POST',
+        body: JSON.stringify({ requestId, ok, ...(status !== undefined ? { status } : {}), ...(error ? { error } : {}) })
+      }).catch(() => undefined);
+    })().catch(() => undefined).finally(() => setTimeout(() => deleteConversationsInFlight.delete(requestId), 120_000));
+  }
+}
+
 /**
  * Keeps the app's grouped pages from being paused (#128).
  *
@@ -3811,6 +3872,7 @@ async function maintainOnce() {
   void revealChats(reply.data.reveals).catch(() => undefined);
   void followChat(reply.data.follow).catch(() => undefined);
   void runImageExports(reply.data.imageExports).catch(() => undefined);
+  void runDeleteConversations(reply.data.deleteConversations).catch(() => undefined);
   if (reply.data.webChatTitleCheck) void checkWebChatTitle(reply.data.webChatTitleCheck).catch(() => undefined);
   // Only the app's own list of open messages may call a marked page left over; an older app sends none.
   if (Array.isArray(reply.data.inputOpeningIds)) void closeLeftoverOpenings(observedTabs, liveOpenings,

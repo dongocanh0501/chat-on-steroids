@@ -56,7 +56,7 @@ vi.mock('../src/main/browser-startup.js', async (importOriginal) => {
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-const { appendEvent, createSession, initSessionStore, observeSessionModel, resetSessionStoreForTests } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, getSession, initSessionStore, observeSessionModel, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const input = await import('../src/main/session/input.js');
 const startInput = await import('../src/main/session/start-input.js');
 const bridge = await import('../src/main/bridge.js');
@@ -230,6 +230,7 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
+        await post('/v1/sessions/' + chatSession + '/delete'),
         // Announces far more body than it sends, and names no content type.
         await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': '5000000', 'content-type': '' } }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
@@ -255,7 +256,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/delete'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -1229,6 +1230,116 @@ describe('stopping an answer', () => {
       expect(stops).not.toHaveBeenCalled();
     } finally {
       stops.mockRestore();
+    }
+  });
+});
+
+describe('deleting a chat', () => {
+  const controls = (sessionId: string, conversationId: string, over: Partial<SessionControlsView> = {}): SessionControlsView => ({
+    sessionId, conversationId, plan: null, automation: 'off', objective: '',
+    activeTurnId: null, finishHeld: false, blocked: '', job: null, ...over
+  });
+
+  it('advertises POST /v1/sessions/{id}/delete in /v1/health', async () => {
+    const health = await call('GET', '/v1/health');
+    expect(health.status).toBe(200);
+    expect(health.body.actions.routes).toContain('POST /v1/sessions/{id}/delete');
+  });
+
+  it('deletes a worker chat remotely and removes its local session by default', async () => {
+    const worker = await makeSession('Worker delete', 'chat-worker-del-1', { kind: 'worker', fromSessionId: chatSession, agentId: 'worker-1', task: 'ping' });
+    const ctrls = vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue(controls(worker, 'chat-worker-del-1'));
+    const del = vi.spyOn(bridge, 'deleteConversationInBrowser').mockResolvedValue({ ok: true, status: 200 });
+    try {
+      const reply = await post('/v1/sessions/' + worker + '/delete');
+      expect(reply.status).toBe(200);
+      expect(reply.body).toEqual({
+        ok: true,
+        sessionId: worker,
+        conversationId: 'chat-worker-del-1',
+        remoteDeleted: true,
+        localRemoved: true
+      });
+      expect(del).toHaveBeenCalledWith('chat-worker-del-1');
+      expect(await getSession(worker)).toBeNull();
+    } finally {
+      del.mockRestore();
+      ctrls.mockRestore();
+    }
+  });
+
+  it('treats an already-deleted ChatGPT conversation (404) as idempotent success and removes local session', async () => {
+    const worker = await makeSession('Worker delete 404', 'chat-worker-del-404', { kind: 'worker', fromSessionId: chatSession, agentId: 'worker-404', task: 'ping' });
+    const ctrls = vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue(controls(worker, 'chat-worker-del-404'));
+    const del = vi.spyOn(bridge, 'deleteConversationInBrowser').mockResolvedValue({ ok: true, status: 404 });
+    try {
+      const reply = await post('/v1/sessions/' + worker + '/delete');
+      expect(reply.status).toBe(200);
+      expect(reply.body).toEqual({
+        ok: true,
+        sessionId: worker,
+        conversationId: 'chat-worker-del-404',
+        remoteDeleted: true,
+        localRemoved: true
+      });
+      expect(await getSession(worker)).toBeNull();
+    } finally {
+      del.mockRestore();
+      ctrls.mockRestore();
+    }
+  });
+
+  it('stamps via=control-api on new POST /v1/inputs chats and allows deleting them (and supports removeLocal=false)', async () => {
+    const newId = randomUUID();
+    const sent = await post('/v1/inputs', { id: newId, text: 'Hello from Orca' });
+    expect(sent.status).toBe(202);
+    const created = await getSession(newId);
+    expect(created?.origin).toMatchObject({ kind: 'desktop', via: 'control-api' });
+
+    const apiSession = await makeSession('Orca chat', 'chat-orca-del-1', { kind: 'desktop', fromSessionId: null, agentId: null, task: '', via: 'control-api' });
+    const ctrls = vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue(controls(apiSession, 'chat-orca-del-1'));
+    const del = vi.spyOn(bridge, 'deleteConversationInBrowser').mockResolvedValue({ ok: true, status: 200 });
+    try {
+      const reply = await post('/v1/sessions/' + apiSession + '/delete', { removeLocal: false });
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({ ok: true, sessionId: apiSession, remoteDeleted: true, localRemoved: false });
+      expect(await getSession(apiSession)).not.toBeNull();
+    } finally {
+      del.mockRestore();
+      ctrls.mockRestore();
+    }
+  });
+
+  it('refuses regular desktop chats, busy turns, and preserves local session when remote delete fails', async () => {
+    const del = vi.spyOn(bridge, 'deleteConversationInBrowser');
+    const ctrls = vi.spyOn(bridge, 'sessionControlsFor');
+    try {
+      // Regular user desktop chat (no origin or desktop origin without via='control-api')
+      const manual = await makeSession('Manual chat', 'chat-manual-1', { kind: 'desktop', fromSessionId: null, agentId: null, task: '' });
+      expect((await post('/v1/sessions/' + chatSession + '/delete')).status).toBe(403);
+      const manualReply = await post('/v1/sessions/' + manual + '/delete');
+      expect(manualReply.status).toBe(403);
+      expect(manualReply.body.error).toBe('delete_not_allowed');
+      expect(del).not.toHaveBeenCalled();
+
+      // Busy worker chat
+      const busy = await makeSession('Busy worker', 'chat-worker-busy', { kind: 'worker', fromSessionId: chatSession, agentId: 'worker-2', task: 't' });
+      ctrls.mockResolvedValueOnce(controls(busy, 'chat-worker-busy', { activeTurnId: 'turn-running' }));
+      const busyReply = await post('/v1/sessions/' + busy + '/delete');
+      expect(busyReply.status).toBe(409);
+      expect(busyReply.body.error).toBe('session_busy');
+      expect(del).not.toHaveBeenCalled();
+
+      // Remote failure / disconnected bridge preserves local session
+      ctrls.mockResolvedValueOnce(controls(busy, 'chat-worker-busy', { activeTurnId: null }));
+      del.mockResolvedValueOnce({ ok: false, error: 'bridge_disconnected' });
+      const failReply = await post('/v1/sessions/' + busy + '/delete');
+      expect(failReply.status).toBe(503);
+      expect(failReply.body.error).toBe('bridge_disconnected');
+      expect(await getSession(busy)).not.toBeNull();
+    } finally {
+      del.mockRestore();
+      ctrls.mockRestore();
     }
   });
 });

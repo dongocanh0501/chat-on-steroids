@@ -663,6 +663,8 @@ export interface SessionOrigin {
    * from, with `fromSessionId` naming the source session. Presentation only; nothing carries over.
    */
   branchOf?: { conversationId: string; messageId: string };
+  /** Set when a desktop-style chat was opened via the Local Control API (e.g., Orca / cos-bridge). */
+  via?: 'control-api';
 }
 
 /** Historical presentation projected from an accepted broker snapshot; grants no worker authority. */

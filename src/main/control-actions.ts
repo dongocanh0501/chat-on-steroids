@@ -1,15 +1,16 @@
 import { z } from 'zod';
 import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
-import type { ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
+import type { ControlApiCancelResult, ControlApiDeleteResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
-import { stopSessionTurn } from './bridge.js';
+import { deleteConversationInBrowser, sessionControlsFor, stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
+import { removeLocalSession } from './session/delete-local.js';
 import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
 import type { InputArgs, InputEntry } from './session/input.js';
 import { getProject } from './projects.js';
@@ -67,14 +68,16 @@ const cancelBody = z.object({}).strict();
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
 const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
+const deleteBody = z.object({ removeLocal: z.boolean().optional() }).strict();
 
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
+const DELETE_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/delete$/;
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
   return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/stop$/.test(route);
+    /^\/v1\/sessions\/[^/]+\/(stop|delete)$/.test(route);
 }
 
 export interface ActionReply {
@@ -188,7 +191,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     mode: 'auto',
     dueAt: Date.now(),
     ...selection,
-    authoredSource: 'text'
+    authoredSource: 'text',
+    via: 'control-api'
   };
   // The switch can flip while the lookups above run; this is the last point before the outbox.
   if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
@@ -275,6 +279,41 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
   return { status: 202, body: reply };
 }
 
+function deletableOrigin(origin: { kind: string; via?: string } | null | undefined): boolean {
+  return origin?.kind === 'worker' || origin?.kind === 'helper' || origin?.via === 'control-api';
+}
+
+async function removeChat(sessionId: string, rawBody: unknown): Promise<ActionReply> {
+  const body = parse(deleteBody, rawBody);
+  const session = await readSession(sessionId);
+  if (!session) throw new RequestError(404, 'session_not_found');
+  if (!deletableOrigin(session.origin)) {
+    throw new RequestError(403, 'delete_not_allowed', 'only worker and control-api chats may be deleted');
+  }
+  if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no ChatGPT chat to delete');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  const controls = await sessionControlsFor(sessionId);
+  if (controls.activeTurnId !== null) {
+    throw new RequestError(409, 'session_busy', 'stop the running answer before deleting this chat');
+  }
+  const remote = await deleteConversationInBrowser(session.conversationId);
+  if (!remote.ok) {
+    if (remote.error === 'bridge_disconnected') throw new RequestError(503, 'bridge_disconnected', 'browser bridge is disconnected');
+    if (remote.error === 'delete_timeout') throw new RequestError(504, 'delete_timeout', 'browser did not confirm deletion in time');
+    throw new RequestError(502, 'remote_delete_failed', remote.status ? `ChatGPT returned HTTP ${remote.status}` : (remote.error ?? 'remote delete failed'));
+  }
+  const localRemoved = body.removeLocal === false ? false : await removeLocalSession(sessionId, { notify: true });
+  logInfo(`control API: deleted ChatGPT chat ${session.conversationId} for session ${sessionId} (localRemoved=${localRemoved})`);
+  const reply: ControlApiDeleteResult = {
+    ok: true,
+    sessionId,
+    conversationId: session.conversationId,
+    remoteDeleted: true,
+    localRemoved
+  };
+  return { status: 200, body: reply };
+}
+
 /** Undefined when the method and path are not an action. */
 export async function serveAction(method: string, route: string, body: unknown): Promise<ActionReply | undefined> {
   if (method !== 'POST') return undefined;
@@ -287,5 +326,7 @@ export async function serveAction(method: string, route: string, body: unknown):
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);
   if (stopMatch) return stop(stopMatch[1]!, body);
+  const deleteMatch = DELETE_ROUTE.exec(route);
+  if (deleteMatch) return removeChat(deleteMatch[1]!, body);
   return undefined;
 }

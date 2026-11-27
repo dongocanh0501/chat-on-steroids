@@ -40,7 +40,7 @@ import { paintWindowTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
-import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, type InputEntry } from './session/input.js';
+import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, type InputEntry } from './session/input.js';
 import { draftOpeningMessage, onGoalChange, nativeGoalFailure } from './goal.js';
 import { cancelTaskRequest, runTaskRequest } from './task-request.js';
 import { randomUUID } from 'node:crypto';
@@ -53,12 +53,13 @@ import { DEFAULT_PHONE_PUSH, type PhonePushSettings } from '../shared/phone-push
 import { retryGoalBrowserHelper } from './goal.js';
 import { requestBrowserPreferences } from './browser-preferences.js';
 import { cancelWebChatTitleCheck, readWebChatTitle } from './web-chat-title.js';
-import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, retireDesktopOpening } from './session/start-input.js';
-import { isSessionRemoving, withSessionRemoval } from './session/removal.js';
+import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser } from './session/start-input.js';
+import { isSessionRemoving } from './session/removal.js';
+import { removeLocalSession } from './session/delete-local.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 import { registerPluginIpc } from './plugins-ipc.js';
 import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
-import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
+import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, renameChatGroup } from './chat-groups.js';
 import { petOverlayControlState, refreshPetOverlayActivities, refreshPetOverlayAppearance, setPetOverlayVisible } from './pet-overlay.js';
 import { confirmedPluginSchemas, pluginRefreshPublications, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
 /**
@@ -146,7 +147,6 @@ import {
 import { extensionDir } from './extension-path.js';
 import { APP_VERSION, extensionDownloadUrl } from './version.js';
 import {
-  deleteSession,
   clearImageStorage,
   onRecordingStorageFullChange,
   recordingStorageFull,
@@ -163,7 +163,7 @@ import {
 } from './session/store.js';
 import { readChatEdits, reviewChatEditPath } from './session/chat-edits.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type EditAt } from './session/turn-changes.js';
-import { forgetSession, notifyChanged, onSessionChange } from './session/recorder.js';
+import { notifyChanged, onSessionChange } from './session/recorder.js';
 import { findInSession, locateMessage, locateSearchMatch, searchSessions } from './session/search.js';
 import { listBookmarks, setBookmark } from './session/bookmarks.js';
 import { readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
@@ -2584,48 +2584,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
   handle('sessions:delete', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
-    return withSessionRemoval(id, async () => {
-      const summary = await getSessionOrNullIfMissing(id);
-      // Trust is permission. Revoke it durably before any other deletion side effect; otherwise
-      // a failed disk commit could leave this chat both trusted and newly unblocked, with its row
-      // already gone and no user control left to repair that authority.
-      if (summary?.conversationId) {
-        await setChatsTrusted([
-          summary.conversationId,
-          ...committedResumeAncestorsFromSummary(summary, summary.conversationId)
-        ], false);
-      }
-      // An unbound desktop chat's opening can recreate the local reservation on startup.
-      // Retire it under the outbox's claim/Send queue before deleting the history.
-      if (summary?.origin?.kind === 'desktop' && !summary.conversationId) await retireDesktopOpening(id);
-      // Detach first. The recorder maps live ChatGPT conversations to session ids, so
-      // deleting the folder underneath a live one left it appending to a session that no
-      // longer existed — the events went to a resurrected half-session with no summary.
-      // Forgetting the mapping makes the next observation open a fresh session instead.
-      const detached = forgetSession(id);
-      // Release first. The current resumed row is also the only UI handle for a Block on one of
-      // its committed predecessors, so deleting the row must clear that whole policy lineage.
-      // Otherwise a hidden source block survives with no remaining row that can release it.
-      if (summary?.conversationId) {
-        setChatsBlocked([
-          summary.conversationId,
-          ...committedResumeAncestorsFromSummary(summary, summary.conversationId)
-        ], false);
-      }
-      // The app's record of its latest automatic message goes first, saved before the chat is (#2074):
-      // that text can be the person's own words, and a crash in between must not leave it behind.
-      if (summary) await forgetOwnSent([...new Set([...(summary.conversationId ? [summary.conversationId] : []), ...(summary.chatIds ?? [])])])
-        .catch((error: Error) => logWarn(`session ${id}: its own-sent record could not be removed (${error.message})`));
-      await deleteSession(id);
-      // A deleted chat leaves its group too; the group itself stays.
-      await forgetChatGroupMember(id);
-      logInfo(
-        detached.length > 0
-          ? `session ${id} deleted; ${detached.length} live conversation(s) will start a new session`
-          : `session ${id} deleted`
-      );
-      return true;
-    });
+    await removeLocalSession(id);
+    return true;
   });
 
   handle('handoff:get', async (payload) => {
